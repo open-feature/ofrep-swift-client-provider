@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import OpenFeature
 @testable import OFREPClientProvider
@@ -7,6 +8,7 @@ public class MockNetworkingService: NetworkingService {
     var mockStatus: Int
     var mockURLResponse: URLResponse?
     var callCounter = 0
+    var lastRequest: URLRequest?
 
     public init(mockData: Data? = nil, mockStatus: Int = 200, mockURLResponse: URLResponse? = nil) {
         self.mockData = mockData
@@ -19,6 +21,7 @@ public class MockNetworkingService: NetworkingService {
 
     public func doRequest(for request: URLRequest) async throws -> (Data, URLResponse) {
         callCounter += 1
+        lastRequest = request
         guard let jsonDictionary = try JSONSerialization.jsonObject(with: request.httpBody!, options: []) as? [String: Any] else {
             throw OpenFeatureError.invalidContextError
         }
@@ -156,4 +159,103 @@ public class MockNetworkingService: NetworkingService {
   ]
 }
 """
+}
+
+/// Replies are scripted per targeting key and per call number for that key (0-based).
+final class ScriptedNetworkingService: NetworkingService {
+    struct Reply {
+        var status = 200
+        var headers: [String: String] = [:]
+        var body = ""
+        var delay: TimeInterval = 0
+    }
+
+    private let lock = NSLock()
+    private var callsPerKey: [String: Int] = [:]
+    private var recorded: [URLRequest] = []
+    private let script: (_ targetingKey: String, _ call: Int) -> Reply
+
+    init(script: @escaping (_ targetingKey: String, _ call: Int) -> Reply) {
+        self.script = script
+    }
+
+    var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func doRequest(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        let key = (json?["context"] as? [String: Any])?["targetingKey"] as? String ?? ""
+        lock.lock()
+        let call = callsPerKey[key, default: 0]
+        callsPerKey[key] = call + 1
+        recorded.append(request)
+        lock.unlock()
+
+        let reply = script(key, call)
+        if reply.delay > 0 {
+            try await Task.sleep(nanoseconds: UInt64(reply.delay * 1_000_000_000))
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: reply.status,
+                                       httpVersion: nil, headerFields: reply.headers)!
+        return (Data(reply.body.utf8), response)
+    }
+
+    static func flags(variant: String, etag: String? = nil, delay: TimeInterval = 0) -> Reply {
+        Reply(headers: etag.map { ["ETag": $0] } ?? [:],
+              body: #"{"flags":[{"key":"my-flag","value":true,"reason":"STATIC","variant":"\#(variant)"}]}"#,
+              delay: delay)
+    }
+}
+
+/// Collects provider events (delivered on the SDK's subscriber queue) for assertions.
+final class EventRecorder {
+    private let lock = NSLock()
+    private var events: [ProviderEvent] = []
+    private var cancellable: AnyCancellable?
+
+    init(_ publisher: AnyPublisher<ProviderEvent, Never>) {
+        cancellable = publisher.sink { [weak self] event in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.events.append(event)
+            self.lock.unlock()
+        }
+    }
+
+    /// Details of every `.error` event received so far.
+    var errorDetails: [ProviderEventDetails?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events.compactMap { event in
+            if case .error(let details) = event { return details }
+            return nil
+        }
+    }
+
+    /// Event kinds without details, e.g. ["reconciling", "error", "ready"].
+    var kinds: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events.map { event -> String in
+            switch event {
+            case .ready: return "ready"
+            case .error: return "error"
+            case .configurationChanged: return "configurationChanged"
+            case .stale: return "stale"
+            case .reconciling: return "reconciling"
+            case .contextChanged: return "contextChanged"
+            }
+        }
+    }
+}
+
+/// Polls `condition` until it holds or `timeout` elapses.
+func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() && Date() < deadline {
+        try? await Task.sleep(nanoseconds: 50_000_000)
+    }
 }

@@ -136,7 +136,7 @@ struct OfrepEvaluationResponse {
     }
 }
 
-struct OfrepEvaluationResponseFlag {
+struct OfrepEvaluationResponseFlag: Equatable {
     let value: JSONValue?
     let key: String?
     let reason: String?

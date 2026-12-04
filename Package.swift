@@ -6,10 +6,10 @@ import PackageDescription
 let package = Package(
     name: "OFREPClientProvider",
     platforms: [
-        .iOS(.v14),
-        .tvOS(.v14),
+        .iOS(.v15),
+        .tvOS(.v15),
         .macOS(.v12),
-        .watchOS(.v7),
+        .watchOS(.v8),
     ],
     products: [
         // Products define the executables and libraries a package produces, making them visible to other packages.
@@ -18,7 +18,7 @@ let package = Package(
             targets: ["OFREPClientProvider"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/open-feature/swift-sdk.git", from: "0.3.0")
+        .package(url: "https://github.com/open-feature/swift-sdk.git", .upToNextMinor(from: "0.7.0"))
     ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
