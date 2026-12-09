@@ -201,6 +201,172 @@ public class OfrepClientProvider: FeatureProvider {
         return try body()
     }
 
+    private func evaluateFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
+        do {
+            return try await fetchFlags(context: context, generation: generation)
+        } catch {
+            guard locked({ generation == self.generation }) else { return .outdated }
+            throw error
+        }
+    }
+
+    private func fetchFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
+        let current = locked { () -> (retryAfter: Date?, etag: String?)? in
+            generation == self.generation ? (apiRetryAfter, etag) : nil
+        }
+        guard let current = current else { return .outdated }
+        let (retryAfter, currentETag) = (current.retryAfter, current.etag)
+        if let retryAfter = retryAfter, retryAfter > Date() {
+            return .rateLimited // don't call the API before the Retry-After date of a previous 429
+        }
+
+        let result: (OfrepEvaluationResponse, HTTPURLResponse)
+        do {
+            result = try await ofrepAPI.postBulkEvaluateFlags(context: context, etag: currentETag)
+        } catch OfrepError.apiTooManyRequestsError(let response) {
+            locked { apiRetryAfter = Self.getRetryAfterDate(from: response) }
+            throw OfrepError.apiTooManyRequestsError(response: response)
+        }
+        let (evaluationResponse, httpResponse) = result
+
+        if httpResponse.statusCode == 304 {
+            return locked { generation == self.generation } ? .successNoChanges : .outdated
+        }
+        if evaluationResponse.isError() {
+            throw Self.bulkError(for: evaluationResponse)
+        }
+
+        let newCache = Dictionary(
+            evaluationResponse.flags.compactMap { flag in flag.key.map { ($0, flag) } },
+            uniquingKeysWith: { _, last in last })
+        let newETag = httpResponse.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : $0 }
+        return locked {
+            guard generation == self.generation else { return .outdated }
+            etag = newETag
+            guard newCache != inMemoryCache else { return .successNoChanges }
+            inMemoryCache = newCache
+            return .successWithChanges
+        }
+    }
+
+    private static func bulkError(for response: OfrepEvaluationResponse) -> OpenFeatureError {
+        switch response.errorCode {
+        case .providerNotReady:
+            return .providerNotReadyError
+        case .parseError:
+            return .parseError(message: response.errorDetails ?? "impossible to parse")
+        case .targetingKeyMissing:
+            return .targetingKeyMissingError
+        case .invalidContext:
+            return .invalidContextError
+        default:
+            return .generalError(message: response.errorDetails ?? "the OFREP API returned an error")
+        }
+    }
+
+    static func getRetryAfterDate(from response: HTTPURLResponse) -> Date? {
+        // value(forHTTPHeaderField:) is case-insensitive; HTTP/2 servers send `retry-after`.
+        guard let retryAfterValue = response.value(forHTTPHeaderField: "Retry-After") else {
+            return nil
+        }
+
+        // Try to parse Retry-After as an interval in seconds
+        if let retryAfterInterval = TimeInterval(retryAfterValue) {
+            return Date().addingTimeInterval(retryAfterInterval)
+        }
+
+        // Try to parse Retry-After as an HTTP-date
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "E, dd MMM yyyy HH:mm:ss z"  // Common HTTP-date format
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+
+        return dateFormatter.date(from: retryAfterValue)
+    }
+
+    private func startPolling(pollInterval: TimeInterval, session: Int) {
+        // Created and resumed under the lock: a shutdown can't slip in between,
+        // and a suspended source must never be released.
+        let previous = locked { () -> DispatchSourceTimer? in
+            guard session == self.session else { return nil }
+            let newTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+            // The first tick is one interval out: the flags were just fetched.
+            newTimer.schedule(deadline: .now() + pollInterval, repeating: pollInterval, leeway: .milliseconds(100))
+            newTimer.setEventHandler { [weak self] in
+                guard let self = self else { return }
+                Task { await self.poll() }
+            }
+            newTimer.resume()
+            defer { timer = newTimer }
+            return timer
+        }
+        previous?.cancel()
+    }
+
+    private func observeForeground(session: Int) {
+        guard let name = Self.foregroundNotification else { return }
+        guard locked({ foregroundObserver == nil }) else { return }
+        // Registered outside the lock; if a concurrent call won the race or shutdown ran, drop this one.
+        let observer = NotificationCenter.default.addObserver(
+            forName: name, object: nil, queue: nil) { [weak self] _ in
+            guard let self = self else { return }
+            Task { await self.poll() }
+        }
+        let isRejected = locked { () -> Bool in
+            guard foregroundObserver == nil, session == self.session else { return true }
+            foregroundObserver = observer
+            return false
+        }
+        if isRejected {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func poll() async {
+        // Skip the tick if the previous poll is still running, so results can't land out of order.
+        let snapshot = locked { () -> (context: EvaluationContext?, generation: Int)? in
+            // If there is already an in-flight initialize / context change, return and do not refetch/poll.
+            guard !pollInFlight, lifecycleFetches == 0 else { return nil }
+            pollInFlight = true
+            return (evaluationContext, generation)
+        }
+        guard let snapshot = snapshot else { return }
+        defer { locked { pollInFlight = false } }
+
+        do {
+            switch try await evaluateFlags(context: snapshot.context, generation: snapshot.generation) {
+            case .successWithChanges:
+                recoverIfNeeded()
+                statusTracker.send(.configurationChanged(nil))
+            case .successNoChanges:
+                recoverIfNeeded()
+            case .rateLimited:
+                markStaleIfReady()
+            case .outdated:
+                break
+            }
+        } catch {
+            markStaleIfReady()
+        }
+    }
+
+    /// Cached flags are still served while a refresh can't happen; they may just be out of date.
+    private func markStaleIfReady() {
+        if status == .ready {
+            statusTracker.send(.stale(nil))
+        }
+    }
+
+    private func recoverIfNeeded() {
+        if status == .stale || status == .error {
+            statusTracker.send(.ready(nil))
+        }
+    }
+}
+
+// MARK: - Flag evaluation
+
+extension OfrepClientProvider {
     public func getBooleanEvaluation(key: String, defaultValue: Bool,
                                      context: EvaluationContext?) throws -> ProviderEvaluation<Bool> {
         let flagCached = try genericEvaluation(key: key)
@@ -297,164 +463,4 @@ public class OfrepClientProvider: FeatureProvider {
 
     /// Every outcome for a superseded generation (context change or shutdown) is `.outdated`, errors included,
     /// so no caller reports a status for a context that is no longer current.
-    private func evaluateFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
-        do {
-            return try await fetchFlags(context: context, generation: generation)
-        } catch {
-            guard locked({ generation == self.generation }) else { return .outdated }
-            throw error
-        }
-    }
-
-    private func fetchFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
-        let (retryAfter, isCurrent, currentETag) = locked { () -> (Date?, Bool, String?) in
-            let isCurrent = generation == self.generation
-            return (apiRetryAfter, isCurrent, isCurrent ? etag : nil)
-        }
-        guard isCurrent else { return .outdated }
-        if let retryAfter = retryAfter, retryAfter > Date() {
-            return .rateLimited // don't call the API before the Retry-After date of a previous 429
-        }
-
-        let result: (OfrepEvaluationResponse, HTTPURLResponse)
-        do {
-            result = try await ofrepAPI.postBulkEvaluateFlags(context: context, etag: currentETag)
-        } catch OfrepError.apiTooManyRequestsError(let response) {
-            locked { apiRetryAfter = Self.getRetryAfterDate(from: response) }
-            throw OfrepError.apiTooManyRequestsError(response: response)
-        }
-        let (evaluationResponse, httpResponse) = result
-
-        if httpResponse.statusCode == 304 {
-            return locked { generation == self.generation } ? .successNoChanges : .outdated
-        }
-        if evaluationResponse.isError() {
-            throw Self.bulkError(for: evaluationResponse)
-        }
-
-        let newCache = Dictionary(
-            evaluationResponse.flags.compactMap { flag in flag.key.map { ($0, flag) } },
-            uniquingKeysWith: { _, last in last })
-        let newETag = httpResponse.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : $0 }
-        return locked {
-            guard generation == self.generation else { return .outdated }
-            etag = newETag
-            guard newCache != inMemoryCache else { return .successNoChanges }
-            inMemoryCache = newCache
-            return .successWithChanges
-        }
-    }
-
-    private static func bulkError(for response: OfrepEvaluationResponse) -> OpenFeatureError {
-        switch response.errorCode {
-        case .providerNotReady:
-            return .providerNotReadyError
-        case .parseError:
-            return .parseError(message: response.errorDetails ?? "impossible to parse")
-        case .targetingKeyMissing:
-            return .targetingKeyMissingError
-        case .invalidContext:
-            return .invalidContextError
-        default:
-            return .generalError(message: response.errorDetails ?? "the OFREP API returned an error")
-        }
-    }
-
-    static func getRetryAfterDate(from response: HTTPURLResponse) -> Date? {
-        // value(forHTTPHeaderField:) is case-insensitive; HTTP/2 servers send `retry-after`.
-        guard let retryAfterValue = response.value(forHTTPHeaderField: "Retry-After") else {
-            return nil
-        }
-
-        // Try to parse Retry-After as an interval in seconds
-        if let retryAfterInterval = TimeInterval(retryAfterValue) {
-            return Date().addingTimeInterval(retryAfterInterval)
-        }
-
-        // Try to parse Retry-After as an HTTP-date
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "E, dd MMM yyyy HH:mm:ss z"  // Common HTTP-date format
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-
-        return dateFormatter.date(from: retryAfterValue)
-    }
-
-    private func startPolling(pollInterval: TimeInterval, session: Int) {
-        // Created and resumed under the lock: a shutdown can't slip in between, and a suspended source must never be released.
-        let previous = locked { () -> DispatchSourceTimer? in
-            guard session == self.session else { return nil }
-            let newTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
-            // The first tick is one interval out: the flags were just fetched.
-            newTimer.schedule(deadline: .now() + pollInterval, repeating: pollInterval, leeway: .milliseconds(100))
-            newTimer.setEventHandler { [weak self] in
-                guard let self = self else { return }
-                Task { await self.poll() }
-            }
-            newTimer.resume()
-            defer { timer = newTimer }
-            return timer
-        }
-        previous?.cancel()
-    }
-
-    private func observeForeground(session: Int) {
-        guard let name = Self.foregroundNotification else { return }
-        guard locked({ foregroundObserver == nil }) else { return }
-        // Registered outside the lock; if a concurrent call won the race or shutdown ran, drop this one.
-        let observer = NotificationCenter.default.addObserver(
-            forName: name, object: nil, queue: nil) { [weak self] _ in
-            guard let self = self else { return }
-            Task { await self.poll() }
-        }
-        let isRejected = locked { () -> Bool in
-            guard foregroundObserver == nil, session == self.session else { return true }
-            foregroundObserver = observer
-            return false
-        }
-        if isRejected {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-
-    private func poll() async {
-        // Skip the tick if the previous poll is still running, so results can't land out of order.
-        let snapshot = locked { () -> (context: EvaluationContext?, generation: Int)? in
-            // If there is already an in-flight initialize / context change, return and do not refetch/poll.
-            guard !pollInFlight, lifecycleFetches == 0 else { return nil }
-            pollInFlight = true
-            return (evaluationContext, generation)
-        }
-        guard let snapshot = snapshot else { return }
-        defer { locked { pollInFlight = false } }
-
-        do {
-            switch try await evaluateFlags(context: snapshot.context, generation: snapshot.generation) {
-            case .successWithChanges:
-                recoverIfNeeded()
-                statusTracker.send(.configurationChanged(nil))
-            case .successNoChanges:
-                recoverIfNeeded()
-            case .rateLimited:
-                markStaleIfReady()
-            case .outdated:
-                break
-            }
-        } catch {
-            markStaleIfReady()
-        }
-    }
-
-    /// Cached flags are still served while a refresh can't happen; they may just be out of date.
-    private func markStaleIfReady() {
-        if status == .ready {
-            statusTracker.send(.stale(nil))
-        }
-    }
-
-    private func recoverIfNeeded() {
-        if status == .stale || status == .error {
-            statusTracker.send(.ready(nil))
-        }
-    }
 }
