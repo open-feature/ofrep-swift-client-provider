@@ -1,15 +1,25 @@
 {
-  "originHash" : "601ba40104480855dcbb6e5274e16687c7f2a5cddd14f9b5a0e522e4e9621b39",
-  "pins" : [
-    {
-      "identity" : "swift-sdk",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/open-feature/swift-sdk.git",
-      "state" : {
-        "revision" : "e2be5852827d7d6b837b9a4e577bb52bea6322d7",
-        "version" : "0.3.0"
+  "object": {
+    "pins": [
+      {
+        "package": "swift-log",
+        "repositoryURL": "https://github.com/apple/swift-log",
+        "state": {
+          "branch": null,
+          "revision": "c7413d967b97aae67c46452bf7645bdb7b200e8e",
+          "version": "1.17.2"
+        }
+      },
+      {
+        "package": "OpenFeature",
+        "repositoryURL": "https://github.com/open-feature/swift-sdk.git",
+        "state": {
+          "branch": null,
+          "revision": "210b9391fd6c73d3147eca131fbcbc549911a7f2",
+          "version": "0.7.1"
+        }
       }
-    }
-  ],
-  "version" : 3
+    ]
+  },
+  "version": 1
 }

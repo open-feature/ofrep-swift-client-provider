@@ -76,10 +76,12 @@ public enum JSONValue: Codable, Equatable {
     }
 
     public func asDouble() -> Double? {
-        if case .double(let value) = self {
-            return value
+        switch self {
+        case .double(let value): return value
+        // JSONDecoder decodes whole numbers like `1.0` as integers.
+        case .integer(let value): return Double(value)
+        default: return nil
         }
-        return nil
     }
 
     public func asObject() -> [String: JSONValue]? {
