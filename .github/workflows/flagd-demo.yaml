@@ -1,0 +1,107 @@
+name: flagd demo
+
+on:
+  pull_request:
+    branches:
+      - "main"
+  workflow_dispatch:
+
+jobs:
+  flagd-demo:
+    runs-on: macos-26
+    env:
+      FLAGD_VERSION: 0.19.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ofrep-swift-client-provider
+
+      - name: Select Xcode 26.6
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+
+      - name: Start flagd
+        run: |
+          curl -sSL "https://github.com/open-feature/flagd/releases/download/flagd%2Fv${FLAGD_VERSION}/flagd_${FLAGD_VERSION}_Darwin_arm64.tar.gz" | tar xz flagd
+          cat > flags.flagd.json <<'EOF'
+          {
+            "$schema": "https://flagd.dev/schema/v0/flags.json",
+            "flags": {
+              "bool-flag": {
+                "state": "ENABLED",
+                "variants": { "on": true, "off": false },
+                "defaultVariant": "on"
+              },
+              "color-flag": {
+                "state": "ENABLED",
+                "variants": { "red": "red", "blue": "blue" },
+                "defaultVariant": "red",
+                "targeting": { "if": [{ "==": [{ "var": "targetingKey" }, "xyz"] }, "blue"] }
+              }
+            }
+          }
+          EOF
+          ./flagd start --uri file:./flags.flagd.json > flagd.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -sf -X POST localhost:8016/ofrep/v1/evaluate/flags -d '{"context":{"targetingKey":"abc"}}' && exit 0
+            sleep 1
+          done
+          cat flagd.log
+          exit 1
+
+      - name: Create demo package
+        run: |
+          mkdir -p demo/Sources
+          cat > demo/Package.swift <<'EOF'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+              name: "ofrep-demo",
+              platforms: [.macOS(.v12)],
+              dependencies: [
+                  .package(path: "../ofrep-swift-client-provider"),
+                  .package(url: "https://github.com/open-feature/swift-sdk.git", .upToNextMinor(from: "0.7.1")),
+              ],
+              targets: [.executableTarget(name: "ofrep-demo", dependencies: [
+                  .product(name: "OFREPClientProvider", package: "ofrep-swift-client-provider"),
+                  .product(name: "OpenFeature", package: "swift-sdk"),
+              ], path: "Sources")]
+          )
+          EOF
+          cat > demo/Sources/main.swift <<'EOF'
+          import Foundation
+          import OFREPClientProvider
+          import OpenFeature
+
+          var failed = false
+          func check<T: Equatable>(_ details: FlagEvaluationDetails<T>, _ expected: T) {
+              print(details)
+              if details.value != expected {
+                  print("FAIL: \(details.flagKey) expected \(expected), got \(details.value)")
+                  failed = true
+              }
+          }
+
+          let provider = OfrepClientProvider(options: OfrepProviderOptions(endpoint: "http://localhost:8016"))
+          await OpenFeatureAPI.shared.setProviderAndWait(
+              provider: provider, initialContext: ImmutableContext(targetingKey: "abc"))
+          let client = OpenFeatureAPI.shared.getClient()
+
+          check(client.getBooleanDetails(key: "bool-flag", defaultValue: false), true)
+          check(client.getStringDetails(key: "color-flag", defaultValue: "none"), "red")
+
+          // context change triggers a bulk re-fetch
+          await OpenFeatureAPI.shared.setEvaluationContextAndWait(evaluationContext: ImmutableContext(targetingKey: "xyz"))
+          check(client.getStringDetails(key: "color-flag", defaultValue: "none"), "blue")
+
+          check(client.getStringDetails(key: "missing-flag", defaultValue: "none"), "none")
+
+          exit(failed ? 1 : 0)
+          EOF
+
+      - name: Run demo
+        working-directory: demo
+        run: swift run
+
+      - name: flagd logs
+        if: always()
+        run: cat flagd.log
