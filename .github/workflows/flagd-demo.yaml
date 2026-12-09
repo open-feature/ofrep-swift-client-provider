@@ -21,7 +21,8 @@ jobs:
 
       - name: Start flagd
         run: |
-          curl -sSL "https://github.com/open-feature/flagd/releases/download/flagd%2Fv${FLAGD_VERSION}/flagd_${FLAGD_VERSION}_Darwin_arm64.tar.gz" | tar xz flagd
+          curl -sSL "https://github.com/open-feature/flagd/releases/download/flagd%2Fv${FLAGD_VERSION}/flagd_${FLAGD_VERSION}_Darwin_arm64.tar.gz" | tar xz ./flagd_darwin_arm64
+          mv flagd_darwin_arm64 flagd
           cat > flags.flagd.json <<'EOF'
           {
             "$schema": "https://flagd.dev/schema/v0/flags.json",
