@@ -2,7 +2,7 @@
 
 This repository contains the OFREP *(openfeature remote evaluation protocol)* Swift OpenFeature provider for accessing your feature flags with the [OFREP protocol](https://github.com/open-feature/protocol/).
 
-In conjuction with the [OpenFeature SDK](https://openfeature.dev/docs/reference/concepts/provider) you will be able to evaluate your feature flags in your **iOS**/**tvOS**/**macOS**/**watchOS** applications.
+In conjuction with the [OpenFeature SDK](https://openfeature.dev/docs/reference/concepts/provider) you will be able to evaluate your feature flags in your **iOS**/**tvOS**/**macOS**/**watchOS** applications (iOS 15+, tvOS 15+, macOS 12+, watchOS 8+; requires OpenFeature Swift SDK 0.7.x).
 
 ## Dependency Setup
 
@@ -48,7 +48,7 @@ import OpenFeature
 let options = OfrepProviderOptions(endpoint: "https://your_domain.io")
 let provider = OfrepClientProvider(options: options)
 
-let evaluationContext = MutableContext(targetingKey: "myTargetingKey", structure: MutableStructure())
+let evaluationContext = ImmutableContext(targetingKey: "myTargetingKey")
 OpenFeatureAPI.shared.setProvider(provider: provider, initialContext: evaluationContext)
 ```
 
@@ -59,7 +59,7 @@ The `setProvider()` function is synchronous and returns immediately, however thi
 If you prefer to wait until the fetch is done you can use the `async/await` compatible API available for waiting the Provider to become ready:
 
 ```swift
-await OpenFeatureAPI.shared.setProviderAndWait(provider: provider)
+await OpenFeatureAPI.shared.setProviderAndWait(provider: provider, initialContext: evaluationContext)
 ```
 
 ### Update the Evaluation Context
@@ -67,7 +67,7 @@ await OpenFeatureAPI.shared.setProviderAndWait(provider: provider)
 During the usage of your application it may appears that the `EvaluationContext` should be updated. For example if a not logged in user, authentify himself you will probably have to update the evaluation context.
 
 ```swift
-let ctx = MutableContext(targetingKey: "myNewTargetingKey", structure: MutableStructure())
+let ctx = ImmutableContext(targetingKey: "myNewTargetingKey")
 OpenFeatureAPI.shared.setEvaluationContext(evaluationContext: ctx)
 ```
 
@@ -96,7 +96,7 @@ client.getIntegerValue(key: "my-flag", defaultValue: 1)
 client.getDoubleValue(key: "my-flag", defaultValue: 1.1)
 
 // Object
-client.getObjectValue(key: "my-flag", defaultValue: Value.structure(["key":Value.integer("1234")])
+client.getObjectValue(key: "my-flag", defaultValue: Value.structure(["key": Value.integer(1234)]))
 ```
 
 > [!NOTE]  
@@ -111,8 +111,8 @@ To listen to them you can add an event handler via the `OpenFeatureAPI` shared i
 
 ```swift
 OpenFeatureAPI.shared.observe().sink { event in
-    if event == .error {
-        // An error has been emitted
+    if case .error(let details) = event {
+        // An error has been emitted, see details?.errorCode / details?.message
     }
 }
 ```
@@ -121,5 +121,8 @@ OpenFeatureAPI.shared.observe().sink { event in
 - `.ready`: Provider is ready.
 - `.error`: Provider in error.
 - `.configurationChanged`: Configuration has changed in the flag management system.
-- `.PROVIDER_STALE`: Provider has not the latest version of the feature flags.
-- `.notReady`: Provider is not ready to evaluate the feature flags.
+- `.stale`: Provider has not the latest version of the feature flags.
+- `.reconciling`: Provider is fetching flags for a new evaluation context.
+- `.contextChanged`: Provider has finished fetching flags for the new evaluation context.
+
+Each event carries optional `ProviderEventDetails`. New subscribers first receive an event reflecting the provider's current status.
