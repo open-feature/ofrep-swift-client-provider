@@ -4,6 +4,8 @@ struct EvaluationResponseDTO: Codable {
     var flags: [EvaluationResponseFlagDTO]?
     let errorCode: String?
     let errorDetails: String?
+    /// Optional real-time change notification endpoints
+    var eventStreams: [EventStream]?
 }
 
 struct EvaluationResponseFlagDTO: Codable {
@@ -70,6 +72,7 @@ struct OfrepEvaluationResponse {
     let flags: [OfrepEvaluationResponseFlag]
     let errorCode: ErrorCode?
     let errorDetails: String?
+    var eventStreams: [EventStream]?
 
     func isError() -> Bool {
         return errorCode != nil
@@ -113,7 +116,8 @@ struct OfrepEvaluationResponse {
             errCode = convertErrorCode(code: errorCode)
         }
 
-        return OfrepEvaluationResponse(flags: flagsConverted, errorCode: errCode, errorDetails: errDetails)
+        return OfrepEvaluationResponse(
+            flags: flagsConverted, errorCode: errCode, errorDetails: errDetails, eventStreams: dto.eventStreams)
     }
 
     static func convertErrorCode(code: String) -> ErrorCode {

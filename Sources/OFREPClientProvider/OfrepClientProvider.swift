@@ -14,28 +14,44 @@ struct Metadata: ProviderMetadata {
 }
 
 public class OfrepClientProvider: FeatureProvider {
-    private let statusTracker = ProviderStatusTracker()
-    private var options: OfrepProviderOptions
+    let statusTracker = ProviderStatusTracker()
+    let options: OfrepProviderOptions
     private let ofrepAPI: OfrepAPI
+    let sseManager: SseManager
 
     // All mutable state below is guarded by `lock`: polling, lifecycle calls and
     // flag evaluations run on different threads.
     private let lock = NSLock()
-    private var evaluationContext: EvaluationContext?
+    var evaluationContext: EvaluationContext?
     /// Incremented on every context change; results fetched for an older generation are dropped.
-    private var generation = 0
+    var generation = 0
     /// nil until flags are loaded for the current context; a loaded cache may be empty.
-    private var inMemoryCache: [String: OfrepEvaluationResponseFlag]?
+    var inMemoryCache: [String: OfrepEvaluationResponseFlag]?
     /// ETag of the response `inMemoryCache` was built from; always updated together with it.
     private var etag: String?
     private var apiRetryAfter: Date?
     private var timer: DispatchSourceTimer?
-    private var pollInFlight = false
-    /// Number of initialize / context-change fetches still running; polls are skipped while any is.
-    private var lifecycleFetches = 0
+    /// True while a background refresh (poll, foreground, SSE) is fetching.
+    var refreshInFlight = false
+    /// Number of initialize / context-change fetches still running; refreshes wait while any is.
+    var lifecycleFetches = 0
     private var foregroundObserver: NSObjectProtocol?
+    var backgroundObserver: NSObjectProtocol?
     /// Incremented by `shutdown`; an `initialize` started in an older session must not start polling or report status.
-    private var session = 0
+    var session = 0
+    /// True between `initialize` and `shutdown`.
+    var isStarted = false
+
+    /// Streams advertised by the last bulk evaluation of the current context.
+    var eventStreams: [EventStream]?
+    /// A refresh that must not be dropped, waiting for the running fetch to end.
+    var pendingRefresh: RefreshRequest?
+    /// SSE refetch events merged during the debounce window.
+    var debouncedSseRefresh: RefreshRequest?
+    var backgroundedAt: Date?
+    var inactivityTimer: DispatchSourceTimer?
+    /// True once the streams were closed for inactivity; they reopen on the next foreground.
+    var streamsSuspended = false
 
     /// Posted when the app returns to the foreground; triggers a re-fetch of the flags.
     static var foregroundNotification: Notification.Name? {
@@ -53,6 +69,10 @@ public class OfrepClientProvider: FeatureProvider {
     public init(options: OfrepProviderOptions) {
         self.options = options
         self.ofrepAPI = OfrepAPI(networkingService: options.networkService ?? URLSession.shared, options: options)
+        self.sseManager = SseManager(factory: options.sseStreamFactory, parser: options.sseEventParser)
+        sseManager.onRefetch = { [weak self] metadata in
+            self?.scheduleSseRefresh(metadata)
+        }
     }
 
     public var hooks: [any Hook] = []
@@ -66,22 +86,25 @@ public class OfrepClientProvider: FeatureProvider {
 
     deinit {
         timer?.cancel()
-        if let observer = foregroundObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        inactivityTimer?.cancel()
+        [foregroundObserver, backgroundObserver].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
     }
 
     public func initialize(initialContext: (any EvaluationContext)?) -> Future<Void, Never> {
         Future { promise in
             // Claim the generation synchronously: the SDK serializes lifecycle calls, but not the Tasks they start.
             let generation = self.beginContext(initialContext)
-            let session = self.locked { self.session }
+            let session = self.locked { () -> Int in
+                self.isStarted = true
+                return self.session
+            }
             Task {
                 var isFatal = false
                 do {
                     switch try await self.evaluateFlags(context: initialContext, generation: generation) {
                     case .successWithChanges, .successNoChanges:
                         self.statusTracker.send(.ready(nil))
+                        self.syncEventStreams(generation: generation, force: true)
                     case .rateLimited:
                         self.statusTracker.send(.error(ProviderEventDetails(
                             message: "rate limited by the OFREP API", errorCode: .general)))
@@ -96,7 +119,7 @@ public class OfrepClientProvider: FeatureProvider {
                 self.endContext()
                 // Keep refreshing even after a non-fatal failure so the provider can recover on its own.
                 if !isFatal {
-                    self.observeForeground(session: session)
+                    self.observeAppLifecycle(session: session)
                     if self.options.pollInterval > 0 {
                         self.startPolling(pollInterval: self.options.pollInterval, session: session)
                     }
@@ -109,22 +132,23 @@ public class OfrepClientProvider: FeatureProvider {
     /// Called by the SDK when this provider is replaced or the API is shut down.
     public func shutdown() -> Future<Void, Never> {
         Future { promise in
-            let (timer, observer) = self.locked { () -> (DispatchSourceTimer?, NSObjectProtocol?) in
+            let (timer, observers) = self.locked { () -> (DispatchSourceTimer?, [NSObjectProtocol?]) in
                 defer {
                     self.timer = nil
                     self.foregroundObserver = nil
+                    self.backgroundObserver = nil
                 }
                 self.session += 1
                 self.generation += 1 // results of fetches still in flight are dropped as outdated
+                self.isStarted = false
                 self.evaluationContext = nil
                 self.inMemoryCache = nil
                 self.etag = nil
-                return (self.timer, self.foregroundObserver)
+                self.resetEventStreamState()
+                return (self.timer, [self.foregroundObserver, self.backgroundObserver])
             }
             timer?.cancel()
-            if let observer = observer {
-                NotificationCenter.default.removeObserver(observer)
-            }
+            observers.compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
             self.statusTracker.reset()
             promise(.success(()))
         }
@@ -134,6 +158,7 @@ public class OfrepClientProvider: FeatureProvider {
                              newContext: any EvaluationContext) -> Future<Void, Never> {
         Future { promise in
             let generation = self.beginContext(newContext)
+            self.sseManager.close()
             self.statusTracker.send(.reconciling(nil))
             Task {
                 if let event = await self.reconcile(context: newContext, generation: generation) {
@@ -151,6 +176,7 @@ public class OfrepClientProvider: FeatureProvider {
         do {
             switch try await evaluateFlags(context: context, generation: generation) {
             case .successWithChanges, .successNoChanges:
+                syncEventStreams(generation: generation, force: true)
                 return .contextChanged(nil)
             case .outdated:
                 return nil
@@ -165,6 +191,7 @@ public class OfrepClientProvider: FeatureProvider {
             guard generation == self.generation else { return false }
             inMemoryCache = nil
             etag = nil
+            eventStreams = nil
             return true
         }
         return isCurrent ? .error(failure) : nil
@@ -180,7 +207,13 @@ public class OfrepClientProvider: FeatureProvider {
     }
 
     private func endContext() {
-        locked { lifecycleFetches -= 1 }
+        let next = locked { () -> RefreshRequest? in
+            lifecycleFetches -= 1
+            return takePendingRefreshIfIdle()
+        }
+        if let next = next {
+            Task { await self.refresh(next) }
+        }
     }
 
     private static func eventDetails(for error: Error) -> ProviderEventDetails {
@@ -195,34 +228,41 @@ public class OfrepClientProvider: FeatureProvider {
         }
     }
 
-    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+    func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
         return try body()
     }
 
-    private func evaluateFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
+    func evaluateFlags(context: EvaluationContext?, generation: Int, unconditional: Bool = false,
+                       sseMetadata: SseRefetchMetadata? = nil) async throws -> BulkEvaluationStatus {
         do {
-            return try await fetchFlags(context: context, generation: generation)
+            return try await fetchFlags(context: context, generation: generation,
+                                        unconditional: unconditional, sseMetadata: sseMetadata)
         } catch {
             guard locked({ generation == self.generation }) else { return .outdated }
             throw error
         }
     }
 
-    private func fetchFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
+    /// - Parameters:
+    ///   - unconditional: drops `If-None-Match`, to reload everything after a long inactivity.
+    ///   - sseMetadata: set only when an SSE event triggered the fetch.
+    private func fetchFlags(context: EvaluationContext?, generation: Int, unconditional: Bool,
+                            sseMetadata: SseRefetchMetadata?) async throws -> BulkEvaluationStatus {
         let current = locked { () -> (retryAfter: Date?, etag: String?)? in
             generation == self.generation ? (apiRetryAfter, etag) : nil
         }
         guard let current = current else { return .outdated }
-        let (retryAfter, currentETag) = (current.retryAfter, current.etag)
+        let (retryAfter, currentETag) = (current.retryAfter, unconditional ? nil : current.etag)
         if let retryAfter = retryAfter, retryAfter > Date() {
             return .rateLimited // don't call the API before the Retry-After date of a previous 429
         }
 
         let result: (OfrepEvaluationResponse, HTTPURLResponse)
         do {
-            result = try await ofrepAPI.postBulkEvaluateFlags(context: context, etag: currentETag)
+            result = try await ofrepAPI.postBulkEvaluateFlags(
+                context: context, etag: currentETag, sseMetadata: sseMetadata)
         } catch OfrepError.apiTooManyRequestsError(let response) {
             locked { apiRetryAfter = Self.getRetryAfterDate(from: response) }
             throw OfrepError.apiTooManyRequestsError(response: response)
@@ -243,12 +283,18 @@ public class OfrepClientProvider: FeatureProvider {
         return locked {
             guard generation == self.generation else { return .outdated }
             etag = newETag
+            eventStreams = evaluationResponse.eventStreams
             guard newCache != inMemoryCache else { return .successNoChanges }
             inMemoryCache = newCache
             return .successWithChanges
         }
     }
 
+}
+
+// MARK: - Errors and background refresh
+
+extension OfrepClientProvider {
     private static func bulkError(for response: OfrepEvaluationResponse) -> OpenFeatureError {
         switch response.errorCode {
         case .providerNotReady:
@@ -294,7 +340,7 @@ public class OfrepClientProvider: FeatureProvider {
             newTimer.schedule(deadline: .now() + pollInterval, repeating: pollInterval, leeway: .milliseconds(100))
             newTimer.setEventHandler { [weak self] in
                 guard let self = self else { return }
-                Task { await self.poll() }
+                Task { await self.refresh(RefreshRequest(kind: .poll)) }
             }
             newTimer.resume()
             defer { timer = newTimer }
@@ -303,164 +349,42 @@ public class OfrepClientProvider: FeatureProvider {
         previous?.cancel()
     }
 
-    private func observeForeground(session: Int) {
+    /// Re-fetches on foreground and closes the SSE streams after a long time in the background.
+    private func observeAppLifecycle(session: Int) {
         guard let name = Self.foregroundNotification else { return }
         guard locked({ foregroundObserver == nil }) else { return }
         // Registered outside the lock; if a concurrent call won the race or shutdown ran, drop this one.
-        let observer = NotificationCenter.default.addObserver(
-            forName: name, object: nil, queue: nil) { [weak self] _ in
+        let center = NotificationCenter.default
+        let foreground = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
             guard let self = self else { return }
-            Task { await self.poll() }
+            Task { await self.handleForeground() }
+        }
+        let background = Self.backgroundNotification.map { name in
+            center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.handleBackground()
+            }
         }
         let isRejected = locked { () -> Bool in
             guard foregroundObserver == nil, session == self.session else { return true }
-            foregroundObserver = observer
+            foregroundObserver = foreground
+            backgroundObserver = background
             return false
         }
         if isRejected {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-
-    private func poll() async {
-        // Skip the tick if the previous poll is still running, so results can't land out of order.
-        let snapshot = locked { () -> (context: EvaluationContext?, generation: Int)? in
-            // If there is already an in-flight initialize / context change, return and do not refetch/poll.
-            guard !pollInFlight, lifecycleFetches == 0 else { return nil }
-            pollInFlight = true
-            return (evaluationContext, generation)
-        }
-        guard let snapshot = snapshot else { return }
-        defer { locked { pollInFlight = false } }
-
-        do {
-            switch try await evaluateFlags(context: snapshot.context, generation: snapshot.generation) {
-            case .successWithChanges:
-                recoverIfNeeded()
-                statusTracker.send(.configurationChanged(nil))
-            case .successNoChanges:
-                recoverIfNeeded()
-            case .rateLimited:
-                markStaleIfReady()
-            case .outdated:
-                break
-            }
-        } catch {
-            markStaleIfReady()
+            [foreground, background].compactMap { $0 }.forEach(center.removeObserver)
         }
     }
 
     /// Cached flags are still served while a refresh can't happen; they may just be out of date.
-    private func markStaleIfReady() {
+    func markStaleIfReady() {
         if status == .ready {
             statusTracker.send(.stale(nil))
         }
     }
 
-    private func recoverIfNeeded() {
+    func recoverIfNeeded() {
         if status == .stale || status == .error {
             statusTracker.send(.ready(nil))
         }
     }
-}
-
-// MARK: - Flag evaluation
-
-extension OfrepClientProvider {
-    public func getBooleanEvaluation(key: String, defaultValue: Bool,
-                                     context: EvaluationContext?) throws -> ProviderEvaluation<Bool> {
-        let flagCached = try genericEvaluation(key: key)
-        guard let value = flagCached.value?.asBoolean() else {
-            throw OpenFeatureError.typeMismatchError
-        }
-        return ProviderEvaluation<Bool>(
-            value: value,
-            flagMetadata: flagCached.flagMetadata ?? [:],
-            variant: flagCached.variant,
-            reason: flagCached.reason)
-    }
-
-    public func getStringEvaluation(key: String, defaultValue: String,
-                                    context: EvaluationContext?) throws -> ProviderEvaluation<String> {
-        let flagCached = try genericEvaluation(key: key)
-        guard let value = flagCached.value?.asString() else {
-            throw OpenFeatureError.typeMismatchError
-        }
-        return ProviderEvaluation<String>(
-            value: value,
-            flagMetadata: flagCached.flagMetadata ?? [:],
-            variant: flagCached.variant,
-            reason: flagCached.reason)
-    }
-
-    public func getIntegerEvaluation(key: String, defaultValue: Int64,
-                                     context: EvaluationContext?) throws -> ProviderEvaluation<Int64> {
-        let flagCached = try genericEvaluation(key: key)
-        guard let value = flagCached.value?.asInteger() else {
-            throw OpenFeatureError.typeMismatchError
-        }
-        return ProviderEvaluation<Int64>(
-            value: Int64(value),
-            flagMetadata: flagCached.flagMetadata ?? [:],
-            variant: flagCached.variant,
-            reason: flagCached.reason)
-    }
-
-    public func getDoubleEvaluation(key: String, defaultValue: Double,
-                                    context: EvaluationContext?) throws -> ProviderEvaluation<Double> {
-        let flagCached = try genericEvaluation(key: key)
-        guard let value = flagCached.value?.asDouble() else {
-            throw OpenFeatureError.typeMismatchError
-        }
-        return ProviderEvaluation<Double>(
-            value: value,
-            flagMetadata: flagCached.flagMetadata ?? [:],
-            variant: flagCached.variant,
-            reason: flagCached.reason)
-    }
-
-    public func getObjectEvaluation(key: String, defaultValue: Value,
-                                    context: EvaluationContext?) throws -> ProviderEvaluation<Value> {
-        let flagCached = try genericEvaluation(key: key)
-        guard let value = flagCached.value, value.asObject() != nil || value.asArray() != nil else {
-            throw OpenFeatureError.typeMismatchError
-        }
-        return ProviderEvaluation<Value>(
-            value: value.toValue(),
-            flagMetadata: flagCached.flagMetadata ?? [:],
-            variant: flagCached.variant,
-            reason: flagCached.reason)
-    }
-
-    private func genericEvaluation(key: String) throws -> OfrepEvaluationResponseFlag {
-        guard let cache = locked({ inMemoryCache }) else {
-            throw OpenFeatureError.providerNotReadyError
-        }
-        guard let flagCached = cache[key] else {
-            throw OpenFeatureError.flagNotFoundError(key: key)
-        }
-
-        if flagCached.isError() {
-            switch flagCached.errorCode {
-            case .flagNotFound:
-                throw OpenFeatureError.flagNotFoundError(key: key)
-            case .invalidContext:
-                throw OpenFeatureError.invalidContextError
-            case .parseError:
-                throw OpenFeatureError.parseError(message: flagCached.errorDetails ?? "parse error")
-            case .providerNotReady:
-                throw OpenFeatureError.providerNotReadyError
-            case .targetingKeyMissing:
-                throw OpenFeatureError.targetingKeyMissingError
-            case .typeMismatch:
-                throw OpenFeatureError.typeMismatchError
-            default:
-                throw OpenFeatureError.generalError(message: flagCached.errorDetails ?? "general error")
-            }
-        }
-        return flagCached
-    }
-
-    /// Every outcome for a superseded generation (context change or shutdown) is `.outdated`, errors included,
-    /// so no caller reports a status for a context that is no longer current.
 }

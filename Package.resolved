@@ -2,6 +2,15 @@
   "object": {
     "pins": [
       {
+        "package": "LDSwiftEventSource",
+        "repositoryURL": "https://github.com/launchdarkly/swift-eventsource.git",
+        "state": {
+          "branch": null,
+          "revision": "430a39e5ac704650f9b42913b9dfc2aebb67dcf1",
+          "version": "3.4.0"
+        }
+      },
+      {
         "package": "swift-log",
         "repositoryURL": "https://github.com/apple/swift-log",
         "state": {

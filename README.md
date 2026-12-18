@@ -2,7 +2,7 @@
 
 This repository contains the OFREP *(openfeature remote evaluation protocol)* Swift OpenFeature provider for accessing your feature flags with the [OFREP protocol](https://github.com/open-feature/protocol/).
 
-In conjuction with the [OpenFeature SDK](https://openfeature.dev/docs/reference/concepts/provider) you will be able to evaluate your feature flags in your **iOS**/**tvOS**/**macOS**/**watchOS** applications (iOS 15+, tvOS 15+, macOS 12+, watchOS 8+; requires OpenFeature Swift SDK 0.7.x).
+In conjuction with the [OpenFeature SDK](https://openfeature.dev/docs/reference/concepts/provider) you will be able to evaluate your feature flags in your **iOS**/**tvOS**/**macOS**/**watchOS** applications (iOS 15+, tvOS 15+, macOS 12+, watchOS 9+; requires OpenFeature Swift SDK 0.7.x).
 
 ## Dependency Setup
 
@@ -101,7 +101,38 @@ client.getObjectValue(key: "my-flag", defaultValue: Value.structure(["key": Valu
 
 > [!NOTE]  
 > If you add a new flag in your flag management system, expect some delay before having it available for the provider.
-> Refreshing the cache from remote happens when setting a new provider and/or evaluation context in the global OpenFeatureAPI, but also when a configuration change is detected during the polling.
+> Refreshing the cache from remote happens when setting a new provider and/or evaluation context in the global OpenFeatureAPI, but also when a configuration change is detected during the polling or announced over SSE.
+
+### Real-time updates (SSE)
+
+When the bulk evaluation response contains `eventStreams` the provider connects to every entry of type `sse`.
+
+- On a `refetchEvaluation` event the provider re-fetches the flags, sending the event's `etag` and `lastModified` as the `flagConfigEtag` and `flagConfigLastModified` query parameters. Events received in quick succession are merged into one request.
+- Streams are handled by [LaunchDarkly's swift-eventsource](https://github.com/launchdarkly/swift-eventsource). A dropped stream reconnects with exponential backoff (1 to 60 seconds), sends `Last-Event-ID`, and re-fetches the flags once it is back. Polling, if enabled with `pollInterval`, runs only while a stream is down.
+- After the app has been in the background for the server's `inactivityDelaySec` (120 seconds by default), the streams close. When the app returns, they reconnect and all flags are re-fetched without the ETag. Set `inactivityDelay` to override the delay.
+- On a context change the streams close, and the ones advertised for the new context open.
+- The SSE URLs are opaque and may carry credentials: they are never logged, and `headers` are only sent to the OFREP API.
+
+#### Custom SSE payloads
+
+By default the SSE `data` is parsed as the OFREP JSON payload, `{"type": "refetchEvaluation", "etag": "...", "lastModified": 1771622898}`. If your SSE service wraps that payload, for example Ably nests it under `data`, supply your own `SseEventParser`:
+
+```swift
+struct AblySseEventParser: SseEventParser {
+    func parse(_ message: SseMessage) throws -> OfrepSseEvent? {
+        guard let envelope = try JSONSerialization.jsonObject(with: Data(message.data.utf8)) as? [String: Any],
+              let payload = envelope["data"] else {
+            return nil // ignore the message
+        }
+        let json = try (payload as? String).map { Data($0.utf8) } ?? JSONSerialization.data(withJSONObject: payload)
+        return try OfrepSseEvent.decode(json: json)
+    }
+}
+
+let options = OfrepProviderOptions(endpoint: "https://your_domain.io", sseEventParser: AblySseEventParser())
+```
+
+Return `nil`, or throw, to ignore a message. Only events of type `refetchEvaluation` trigger a re-fetch.
 
 ### Handling Provider Events
 

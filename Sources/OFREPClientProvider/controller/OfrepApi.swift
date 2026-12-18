@@ -11,12 +11,16 @@ class OfrepAPI {
     }
 
     // swiftlint:disable:next cyclomatic_complexity
+    /// - Parameter sseMetadata: set only when an SSE `refetchEvaluation` event triggered this request;
+    ///   sent as the `flagConfigEtag` / `flagConfigLastModified` query parameters.
     func postBulkEvaluateFlags(context: EvaluationContext?,
-                               etag: String? = nil) async throws -> (OfrepEvaluationResponse, HTTPURLResponse) {
+                               etag: String? = nil,
+                               sseMetadata: SseRefetchMetadata? = nil)
+    async throws -> (OfrepEvaluationResponse, HTTPURLResponse) {
         guard let url = URL(string: options.endpoint) else {
             throw InvalidOptions.invalidEndpoint(message: "endpoint [" + options.endpoint + "] is not valid")
         }
-        let ofrepURL = url.appendingPathComponent("ofrep/v1/evaluate/flags")
+        let ofrepURL = Self.withSseMetadata(url.appendingPathComponent("ofrep/v1/evaluate/flags"), sseMetadata)
         var request = URLRequest(url: ofrepURL)
         request.httpMethod = "POST"
         request.timeoutInterval = options.timeout
@@ -62,5 +66,17 @@ class OfrepAPI {
         } catch {
             throw OfrepError.unmarshallError(error: error)
         }
+    }
+
+    static func withSseMetadata(_ url: URL, _ metadata: SseRefetchMetadata?) -> URL {
+        let items = [("flagConfigEtag", metadata?.etag), ("flagConfigLastModified", metadata?.lastModified)]
+            .compactMap { name, value in value.flatMap { $0.isEmpty ? nil : URLQueryItem(name: name, value: $0) } }
+        guard !items.isEmpty, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        components.queryItems = (components.queryItems ?? []) + items
+        components.percentEncodedQuery = components.percentEncodedQuery?
+            .replacingOccurrences(of: "+", with: "%2B")
+        return components.url ?? url
     }
 }
