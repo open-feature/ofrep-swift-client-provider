@@ -30,6 +30,7 @@ jobs:
       - name: Select Xcode 26.6
         run: sudo xcode-select -s /Applications/Xcode_26.6.app
       # first simctl call can take minutes on hosted runners; see actions/runner-images#15247
+      # and https://lesstep.com/github-actions/errors/simctl-first-call-slow/
       - name: Load simulator runtimes
         if: matrix.platform != 'macOS'
         run: time xcrun simctl list -j devices > /dev/null
