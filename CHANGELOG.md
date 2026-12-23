@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/open-feature/ofrep-swift-client-provider/compare/0.1.1...0.2.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* sse event streams ([#16](https://github.com/open-feature/ofrep-swift-client-provider/issues/16))
+
+### ✨ New Features
+
+* sse event streams ([#16](https://github.com/open-feature/ofrep-swift-client-provider/issues/16)) ([8c07504](https://github.com/open-feature/ofrep-swift-client-provider/commit/8c0750465f9a072e6c2cc248d494ff10129ffaa4))
+
 ## [0.1.1](https://github.com/open-feature/ofrep-swift-client-provider/compare/0.1.0...0.1.1) (2026-12-10)
 
 
