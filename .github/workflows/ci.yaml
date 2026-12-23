@@ -19,16 +19,37 @@ jobs:
         include:
           - platform: iOS
             destination: "platform=iOS Simulator,name=iPhone 17,OS=26.5"
+            device: "iPhone 17"
+            runtime: iOS-26-5
           - platform: macOS
             destination: "platform=macOS"
           - platform: watchOS
             destination: "platform=watchOS Simulator,name=Apple Watch Series 11 (42mm),OS=26.5"
+            device: "Apple Watch Series 11 (42mm)"
+            runtime: watchOS-26-5
           - platform: tvOS
             destination: "platform=tvOS Simulator,name=Apple TV 4K (3rd generation),OS=26.5"
+            device: "Apple TV 4K (3rd generation)"
+            runtime: tvOS-26-5
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 26.6
         run: sudo xcode-select -s /Applications/Xcode_26.6.app
+      # boot the simulator up front; xcodebuild intermittently fails to find it on a cold runner
+      - name: Boot ${{ matrix.device }}
+        if: matrix.platform != 'macOS'
+        env:
+          DEVICE: ${{ matrix.device }}
+          RUNTIME: com.apple.CoreSimulator.SimRuntime.${{ matrix.runtime }}
+        run: |
+          udid=$(xcrun simctl list devices available -j \
+            | jq -r --arg rt "$RUNTIME" --arg name "$DEVICE" '.devices[$rt][]? | select(.name == $name) | .udid' \
+            | head -n 1)
+          if [ -z "$udid" ]; then
+            echo "::error::no available '$DEVICE' simulator for $RUNTIME"
+            exit 1
+          fi
+          xcrun simctl bootstatus "$udid" -b
       - name: Build and Test on ${{ matrix.platform }}
         run: |
           if [ "${{ matrix.platform }}" = "macOS" ]; then
