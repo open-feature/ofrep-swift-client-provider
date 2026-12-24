@@ -18,6 +18,12 @@ public class OfrepClientProvider: FeatureProvider {
     let options: OfrepProviderOptions
     private let ofrepAPI: OfrepAPI
     let sseManager: SseManager
+    /// nil when the cache is disabled.
+    private let store: EvaluationStore?
+    /// Every storage call runs here, in order and never under `lock`: user storage may be slow or call back in.
+    /// Shared, so providers on one backend see each other's writes in order.
+    // ponytail: one queue for all providers; per-storage queues if a slow backend ever blocks another provider.
+    static let storageQueue = DispatchQueue(label: "dev.openfeature.ofrep.cache")
 
     // All mutable state below is guarded by `lock`: polling, lifecycle calls and
     // flag evaluations run on different threads.
@@ -29,6 +35,7 @@ public class OfrepClientProvider: FeatureProvider {
     var inMemoryCache: [String: OfrepEvaluationResponseFlag]?
     /// ETag of the response `inMemoryCache` was built from; always updated together with it.
     private var etag: String?
+    var servingPersisted = false
     private var apiRetryAfter: Date?
     private var timer: DispatchSourceTimer?
     /// True while a background refresh (poll, foreground, SSE) is fetching.
@@ -69,6 +76,7 @@ public class OfrepClientProvider: FeatureProvider {
     public init(options: OfrepProviderOptions) {
         self.options = options
         self.ofrepAPI = OfrepAPI(networkingService: options.networkService ?? URLSession.shared, options: options)
+        self.store = options.cacheEnabled ? EvaluationStore(storage: options.cacheStorage, ttl: options.cacheTTL) : nil
         self.sseManager = SseManager(factory: options.sseStreamFactory, parser: options.sseEventParser)
         sseManager.onRefetch = { [weak self] metadata in
             self?.scheduleSseRefresh(metadata)
@@ -99,6 +107,11 @@ public class OfrepClientProvider: FeatureProvider {
                 return self.session
             }
             Task {
+                // Persisted flags are readable right away as STALE; READY waits for the network to confirm them.
+                if self.restorePersisted(context: initialContext, generation: generation) {
+                    self.statusTracker.send(.stale(nil))
+                }
+
                 var isFatal = false
                 do {
                     switch try await self.evaluateFlags(context: initialContext, generation: generation) {
@@ -112,6 +125,7 @@ public class OfrepClientProvider: FeatureProvider {
                         break // a context change or shutdown superseded this call
                     }
                 } catch {
+                    // Persisted flags stay readable; the status tells the application they are unconfirmed.
                     let details = Self.eventDetails(for: error)
                     isFatal = details.errorCode == .providerFatal
                     self.statusTracker.send(.error(details))
@@ -144,6 +158,7 @@ public class OfrepClientProvider: FeatureProvider {
                 self.evaluationContext = nil
                 self.inMemoryCache = nil
                 self.etag = nil
+                self.servingPersisted = false
                 self.resetEventStreamState()
                 return (self.timer, [self.foregroundObserver, self.backgroundObserver])
             }
@@ -159,6 +174,21 @@ public class OfrepClientProvider: FeatureProvider {
         Future { promise in
             let generation = self.beginContext(newContext)
             self.sseManager.close()
+            // Another cache key means other flags: drop the previous ones, in memory and in storage, right away.
+            let oldKey = self.options.cacheKeyHash(for: oldContext)
+            let keyChanged = oldKey != self.options.cacheKeyHash(for: newContext)
+            if keyChanged, let store = self.store {
+                // Queued after the generation bump: any earlier save for the old key runs first, later ones are skipped.
+                Self.storageQueue.async { store.remove(key: oldKey) }
+            }
+            self.locked {
+                // Always: the key ignores most attributes, so a 304 could confirm flags evaluated for the old ones.
+                self.etag = nil
+                if keyChanged {
+                    self.inMemoryCache = nil
+                    self.servingPersisted = false
+                }
+            }
             self.statusTracker.send(.reconciling(nil))
             Task {
                 if let event = await self.reconcile(context: newContext, generation: generation) {
@@ -192,9 +222,28 @@ public class OfrepClientProvider: FeatureProvider {
             inMemoryCache = nil
             etag = nil
             eventStreams = nil
+            servingPersisted = false
             return true
         }
         return isCurrent ? .error(failure) : nil
+    }
+
+    private func restorePersisted(context: EvaluationContext?, generation: Int) -> Bool {
+        guard let store = store else { return false }
+        let key = options.cacheKeyHash(for: context)
+        guard let entry = Self.storageQueue.sync(execute: { store.load(key: key) }) else {
+            return false
+        }
+        let response = OfrepEvaluationResponse.fromEvaluationResponseDTO(dto: entry.data)
+        let flags = response.flagsByKey
+        return locked {
+            guard generation == self.generation else { return false }
+            inMemoryCache = flags
+            etag = entry.etag
+            eventStreams = response.eventStreams
+            servingPersisted = true
+            return true
+        }
     }
 
     private func beginContext(_ context: EvaluationContext?) -> Int {
@@ -213,18 +262,6 @@ public class OfrepClientProvider: FeatureProvider {
         }
         if let next = next {
             Task { await self.refresh(next) }
-        }
-    }
-
-    private static func eventDetails(for error: Error) -> ProviderEventDetails {
-        switch error {
-        case let error as OpenFeatureError:
-            // OpenFeatureError has no localizedDescription of its own; its description is the readable one.
-            return ProviderEventDetails(message: error.description, errorCode: error.errorCode())
-        case OfrepError.apiUnauthorizedError, OfrepError.forbiddenError:
-            return ProviderEventDetails(message: error.localizedDescription, errorCode: .providerFatal)
-        default:
-            return ProviderEventDetails(message: error.localizedDescription, errorCode: .general)
         }
     }
 
@@ -264,27 +301,41 @@ public class OfrepClientProvider: FeatureProvider {
             result = try await ofrepAPI.postBulkEvaluateFlags(
                 context: context, etag: currentETag, sseMetadata: sseMetadata)
         } catch OfrepError.apiTooManyRequestsError(let response) {
-            locked { apiRetryAfter = Self.getRetryAfterDate(from: response) }
+            locked { apiRetryAfter = response.retryAfterDate }
             throw OfrepError.apiTooManyRequestsError(response: response)
         }
         let (evaluationResponse, httpResponse) = result
 
         if httpResponse.statusCode == 304 {
-            return locked { generation == self.generation } ? .successNoChanges : .outdated
+            return locked {
+                guard generation == self.generation else { return .outdated }
+                // The server confirmed the persisted flags: reasons switch from CACHED back to the server's.
+                defer { servingPersisted = false }
+                return servingPersisted ? .successWithChanges : .successNoChanges
+            }
         }
         if evaluationResponse.isError() {
             throw Self.bulkError(for: evaluationResponse)
         }
 
-        let newCache = Dictionary(
-            evaluationResponse.flags.compactMap { flag in flag.key.map { ($0, flag) } },
-            uniquingKeysWith: { _, last in last })
+        let newCache = evaluationResponse.flagsByKey
         let newETag = httpResponse.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : $0 }
+        let cacheKey = options.cacheKeyHash(for: context)
+        if let store = store, let dto = evaluationResponse.dto {
+            let entry = PersistedEvaluation(cacheKeyHash: cacheKey, etag: newETag, writtenAt: Date(), data: dto)
+            Self.storageQueue.async {
+                // Checked on the queue, so an older generation never overwrites or outlives a newer context's entry.
+                guard self.locked({ generation == self.generation }) else { return }
+                store.save(entry)
+            }
+        }
         return locked {
             guard generation == self.generation else { return .outdated }
             etag = newETag
             eventStreams = evaluationResponse.eventStreams
-            guard newCache != inMemoryCache else { return .successNoChanges }
+            let wasPersisted = servingPersisted
+            servingPersisted = false
+            guard wasPersisted || newCache != inMemoryCache else { return .successNoChanges }
             inMemoryCache = newCache
             return .successWithChanges
         }
@@ -292,44 +343,9 @@ public class OfrepClientProvider: FeatureProvider {
 
 }
 
-// MARK: - Errors and background refresh
+// MARK: - Background refresh
 
 extension OfrepClientProvider {
-    private static func bulkError(for response: OfrepEvaluationResponse) -> OpenFeatureError {
-        switch response.errorCode {
-        case .providerNotReady:
-            return .providerNotReadyError
-        case .parseError:
-            return .parseError(message: response.errorDetails ?? "impossible to parse")
-        case .targetingKeyMissing:
-            return .targetingKeyMissingError
-        case .invalidContext:
-            return .invalidContextError
-        default:
-            return .generalError(message: response.errorDetails ?? "the OFREP API returned an error")
-        }
-    }
-
-    static func getRetryAfterDate(from response: HTTPURLResponse) -> Date? {
-        // value(forHTTPHeaderField:) is case-insensitive; HTTP/2 servers send `retry-after`.
-        guard let retryAfterValue = response.value(forHTTPHeaderField: "Retry-After") else {
-            return nil
-        }
-
-        // Try to parse Retry-After as an interval in seconds
-        if let retryAfterInterval = TimeInterval(retryAfterValue) {
-            return Date().addingTimeInterval(retryAfterInterval)
-        }
-
-        // Try to parse Retry-After as an HTTP-date
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "E, dd MMM yyyy HH:mm:ss z"  // Common HTTP-date format
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-
-        return dateFormatter.date(from: retryAfterValue)
-    }
-
     private func startPolling(pollInterval: TimeInterval, session: Int) {
         // Created and resumed under the lock: a shutdown can't slip in between,
         // and a suspended source must never be released.
@@ -387,4 +403,5 @@ extension OfrepClientProvider {
             statusTracker.send(.ready(nil))
         }
     }
+
 }

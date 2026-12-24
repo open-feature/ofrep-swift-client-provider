@@ -12,6 +12,13 @@ public struct OfrepProviderOptions {
     public var inactivityDelay: TimeInterval?
     /// Turns raw SSE messages into OFREP events. Replace it when the SSE service wraps the OFREP payload.
     public var sseEventParser: SseEventParser
+    /// On by default. When false, `cacheStorage` is never read, written or cleared.
+    public var cacheEnabled: Bool
+    /// In memory by default: nothing survives a restart unless the app supplies persistent storage.
+    public var cacheStorage: CacheStorage
+    public var cacheTTL: TimeInterval
+    /// Defaults to `defaultCacheKey`: the endpoint, the auth headers and the targeting key.
+    public var cacheKeyGenerator: (CacheKeyInput) -> String
 
     var sseStreamFactory: SseStreamFactory = EventSourceStreamFactory()
     /// Window in which SSE refetch events are merged into one request.
@@ -24,7 +31,11 @@ public struct OfrepProviderOptions {
         timeout: TimeInterval = 10,
         networkService: NetworkingService? = URLSession.shared,
         inactivityDelay: TimeInterval? = nil,
-        sseEventParser: SseEventParser = DefaultSseEventParser()) {
+        sseEventParser: SseEventParser = DefaultSseEventParser(),
+        cacheEnabled: Bool = true,
+        cacheStorage: CacheStorage = InMemoryCacheStorage(),
+        cacheTTL: TimeInterval = 30 * 24 * 60 * 60,
+        cacheKeyGenerator: @escaping (CacheKeyInput) -> String = OfrepProviderOptions.defaultCacheKey) {
         self.endpoint = endpoint
         self.pollInterval = pollInterval
         self.headers = headers
@@ -32,5 +43,9 @@ public struct OfrepProviderOptions {
         self.networkService = networkService
         self.inactivityDelay = inactivityDelay
         self.sseEventParser = sseEventParser
+        self.cacheEnabled = cacheEnabled
+        self.cacheStorage = cacheStorage
+        self.cacheTTL = cacheTTL
+        self.cacheKeyGenerator = cacheKeyGenerator
     }
 }

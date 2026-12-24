@@ -349,12 +349,12 @@ class OfrepApiTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "http://localhost:1031/"))
         let seconds = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
                                       headerFields: ["retry-after": "120"])!
-        let retryAt = try XCTUnwrap(OfrepClientProvider.getRetryAfterDate(from: seconds))
+        let retryAt = try XCTUnwrap(seconds.retryAfterDate)
         XCTAssertEqual(retryAt.timeIntervalSinceNow, 120, accuracy: 5)
 
         let httpDate = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
                                        headerFields: ["retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"])!
-        XCTAssertEqual(OfrepClientProvider.getRetryAfterDate(from: httpDate),
+        XCTAssertEqual(httpDate.retryAfterDate,
                        Date(timeIntervalSince1970: 1_445_412_480))
     }
 }

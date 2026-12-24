@@ -73,9 +73,14 @@ struct OfrepEvaluationResponse {
     let errorCode: ErrorCode?
     let errorDetails: String?
     var eventStreams: [EventStream]?
+    var dto: EvaluationResponseDTO?
 
     func isError() -> Bool {
         return errorCode != nil
+    }
+
+    var flagsByKey: [String: OfrepEvaluationResponseFlag] {
+        Dictionary(flags.compactMap { flag in flag.key.map { ($0, flag) } }, uniquingKeysWith: { _, last in last })
     }
 
     static func fromEvaluationResponseDTO(dto: EvaluationResponseDTO) -> OfrepEvaluationResponse {
@@ -116,8 +121,8 @@ struct OfrepEvaluationResponse {
             errCode = convertErrorCode(code: errorCode)
         }
 
-        return OfrepEvaluationResponse(
-            flags: flagsConverted, errorCode: errCode, errorDetails: errDetails, eventStreams: dto.eventStreams)
+        return OfrepEvaluationResponse(flags: flagsConverted, errorCode: errCode, errorDetails: errDetails,
+                                       eventStreams: dto.eventStreams, dto: dto)
     }
 
     static func convertErrorCode(code: String) -> ErrorCode {

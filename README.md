@@ -62,6 +62,32 @@ If you prefer to wait until the fetch is done you can use the `async/await` comp
 await OpenFeatureAPI.shared.setProviderAndWait(provider: provider, initialContext: evaluationContext)
 ```
 
+### Local cache
+
+The provider keeps its last successful evaluation in a `CacheStorage`. When it starts with a matching stored evaluation, it emits `STALE` right away and serves those flags with reason `CACHED`, then emits `READY` once the network confirms them (`ERROR` if that fails, with the cached flags still readable). Wait for `READY` for confirmed values, or accept `STALE` for cached ones.
+
+If the cache key changes on a context change, the previous flags are dropped right away. By default the key is a hash of the endpoint, the auth headers (`Authorization`, `api-key`, `x-api-key`, `x-auth-token`, `x-access-token`) and the `targetingKey`; `cacheKeyGenerator` (default `OfrepProviderOptions.defaultCacheKey`) can change it, for example by appending context attributes to `defaultCacheKey(input)`.
+
+The default storage, `InMemoryCacheStorage`, does not survive an app restart. To keep flags across launches, implement `CacheStorage`. Each entry has its own `key` (a hex hash of the cache key), so several providers can share one storage. Calls never run while the provider holds its lock:
+
+```swift
+final class DefaultsCacheStorage: CacheStorage {
+    private func name(_ key: String) -> String { "my.app.ofrep.flags.\(key)" }
+    func load(key: String) -> Data? { UserDefaults.standard.data(forKey: name(key)) }
+    func save(key: String, data: Data) { UserDefaults.standard.set(data, forKey: name(key)) }
+    func remove(key: String) { UserDefaults.standard.removeObject(forKey: name(key)) }
+}
+
+let options = OfrepProviderOptions(
+    endpoint: "https://your_domain.io",
+    cacheStorage: DefaultsCacheStorage(),
+    cacheTTL: 7 * 24 * 60 * 60)  // seconds; default 30 days
+```
+
+To turn the cache off, pass `cacheEnabled: false`; flags are then kept in memory only for the current context.
+
+Flag values are stored as unencrypted JSON; use encrypted storage if they are sensitive.
+
 ### Update the Evaluation Context
 
 During the usage of your application it may appears that the `EvaluationContext` should be updated. For example if a not logged in user, authentify himself you will probably have to update the evaluation context.

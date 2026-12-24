@@ -70,7 +70,8 @@ extension OfrepClientProvider {
     }
 
     private func genericEvaluation(key: String) throws -> OfrepEvaluationResponseFlag {
-        guard let cache = locked({ inMemoryCache }) else {
+        let (cache, isPersisted) = locked { (inMemoryCache, servingPersisted) }
+        guard let cache = cache else {
             throw OpenFeatureError.providerNotReadyError
         }
         guard let flagCached = cache[key] else {
@@ -95,6 +96,9 @@ extension OfrepClientProvider {
                 throw OpenFeatureError.generalError(message: flagCached.errorDetails ?? "general error")
             }
         }
-        return flagCached
+        guard isPersisted else { return flagCached }
+        return OfrepEvaluationResponseFlag(
+            value: flagCached.value, key: flagCached.key, reason: Reason.cached.rawValue,
+            variant: flagCached.variant, errorCode: nil, errorDetails: nil, flagMetadata: flagCached.flagMetadata)
     }
 }
